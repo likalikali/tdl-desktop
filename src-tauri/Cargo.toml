@@ -1,6 +1,6 @@
 [package]
 name = "tdl-desktop"
-version = "0.2.2"
+version = "0.2.3"
 description = "A modern desktop client for tdl"
 authors = ["TDL Desktop"]
 license = "AGPL-3.0-only"

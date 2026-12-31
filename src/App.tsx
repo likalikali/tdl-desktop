@@ -69,6 +69,7 @@ const DEFAULT_CONFIG: AppConfig = {
   desktopUpdateUrl: "",
   tdlNamespace: "default",
   tdlStorage: "",
+  tdlProxy: "",
 };
 
 const AUTO_CHAT_REFRESH_MS = 60_000;
@@ -202,7 +203,7 @@ function App() {
   const [continueLast, setContinueLast] = useState(false);
   const [restart, setRestart] = useState(false);
   const [desc, setDesc] = useState(false);
-  const [takeout, setTakeout] = useState(false);
+  const [takeout, setTakeout] = useState(true);
   const [rewriteExt, setRewriteExt] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(true);
   const [runningTaskId, setRunningTaskId] = useState<string | null>(null);

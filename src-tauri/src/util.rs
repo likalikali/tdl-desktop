@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     thread,
     time::{Duration, Instant},
@@ -14,6 +14,118 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+mod win_job {
+    use std::{ffi::c_void, process::Child, sync::OnceLock};
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct JobHandle(usize);
+
+    fn global_job() -> Option<usize> {
+        static JOB: OnceLock<Option<JobHandle>> = OnceLock::new();
+        JOB.get_or_init(|| unsafe {
+            let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(JobHandle(handle as usize))
+        })
+        .as_ref()
+        .map(|job| job.0)
+    }
+
+    pub fn attach_child(child: &Child) {
+        let Some(job) = global_job() else {
+            return;
+        };
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, child.id());
+            if proc_handle.is_null() {
+                return;
+            }
+            let _ = AssignProcessToJobObject(job as *mut c_void, proc_handle);
+            let _ = CloseHandle(proc_handle);
+        }
+    }
+}
+
+pub fn attach_child_to_kill_on_close_job(child: &Child) {
+    #[cfg(windows)]
+    {
+        win_job::attach_child(child);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+    }
+}
 
 pub fn apply_hidden_process_flags(command: &mut Command) {
     #[cfg(windows)]
@@ -238,6 +350,7 @@ pub fn run_with_timeout(
     let mut child = command
         .spawn()
         .map_err(|error| format!("启动进程失败: {error}"))?;
+    attach_child_to_kill_on_close_job(&child);
     let started = Instant::now();
 
     loop {

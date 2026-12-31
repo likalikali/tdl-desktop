@@ -12,7 +12,8 @@ use crate::{
     diagnostics::diagnostics_snapshot,
     download::{
         build_download_args, build_records, shared_output_tail, spawn_output_reader,
-        spawn_process_monitor, ChildProcessGuard, PendingHistoryGuard, ProcessMonitorArgs,
+        spawn_process_monitor, stabilize_proxy_download_args, ChildProcessGuard, DownloadRetrySpec,
+        PendingHistoryGuard, ProcessMonitorArgs,
     },
     redaction::redact_support_text,
     state::AppState,
@@ -23,8 +24,8 @@ use crate::{
         DownloadStarted, LogPackageInfo, SourceMode, TdlInfo, TdlUpdateEvent, TdlUpdateStatus,
     },
     util::{
-        apply_hidden_process_flags, lock, preview_command, tdl_database_guard,
-        validate_download_dir,
+        apply_hidden_process_flags, attach_child_to_kill_on_close_job, lock, preview_command,
+        tdl_database_guard, validate_download_dir,
     },
 };
 
@@ -158,7 +159,9 @@ pub fn start_download(
     let args = if request.mode == SourceMode::Raw {
         add_missing_raw_global_args(&config, args)
     } else {
-        prepend_tdl_global_args(&config, args)
+        let with_globals = prepend_tdl_global_args(&config, args);
+        let (stabilized, _) = stabilize_proxy_download_args(with_globals);
+        stabilized
     };
 
     if request.mode != SourceMode::Raw {
@@ -190,6 +193,7 @@ pub fn start_download(
     let mut child = command
         .spawn()
         .map_err(|error| format!("启动 tdl 失败: {error}"))?;
+    attach_child_to_kill_on_close_job(&child);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -217,6 +221,11 @@ pub fn start_download(
         ));
     }
 
+    let retry_spec = (request.mode != SourceMode::Raw).then(|| DownloadRetrySpec {
+        tdl_path: tdl_path.clone(),
+        args: args.clone(),
+    });
+
     spawn_process_monitor(ProcessMonitorArgs {
         app,
         state: state.refs(),
@@ -227,6 +236,7 @@ pub fn start_download(
         output_tail,
         output_join_handles,
         database_guard,
+        retry_spec,
     });
     child_guard.disarm();
     history_guard.disarm();

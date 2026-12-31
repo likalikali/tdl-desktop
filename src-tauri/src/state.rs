@@ -12,7 +12,7 @@ use std::{
 use chrono::Utc;
 
 use crate::{
-    types::{AppConfig, DownloadRecord},
+    types::{AppConfig, DownloadRecord, DownloadStatus},
     util::{default_download_dir, read_json, write_json},
 };
 
@@ -43,7 +43,21 @@ impl AppState {
 
         let mut config = read_json(&app_dir.join(CONFIG_FILE)).unwrap_or_else(default_config);
         fill_config_defaults(&mut config, &app_dir);
-        let history = read_json(&app_dir.join(HISTORY_FILE)).unwrap_or_default();
+        let mut history: Vec<DownloadRecord> =
+            read_json(&app_dir.join(HISTORY_FILE)).unwrap_or_default();
+        let now = Utc::now().to_rfc3339();
+        let mut reconciled = false;
+        for record in &mut history {
+            if record.status == DownloadStatus::Downloading {
+                record.status = DownloadStatus::Cancelled;
+                record.completed_at = Some(now.clone());
+                record.error = Some("上次应用退出时下载任务未完成".to_string());
+                reconciled = true;
+            }
+        }
+        if reconciled {
+            let _ = write_json(&app_dir.join(HISTORY_FILE), &history);
+        }
         let seed = Utc::now().timestamp_millis().max(0) as u64;
 
         Ok(Self {

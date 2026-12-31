@@ -21,8 +21,8 @@ use crate::{
         LoginStarted, LoginStatus, LoginStatusRequest,
     },
     util::{
-        apply_hidden_process_flags, lock, run_with_timeout, strip_ansi, tdl_database_guard,
-        tdl_database_guard_for_quick_task, TdlDatabaseGuard,
+        apply_hidden_process_flags, attach_child_to_kill_on_close_job, lock, run_with_timeout,
+        strip_ansi, tdl_database_guard, tdl_database_guard_for_quick_task, TdlDatabaseGuard,
     },
 };
 
@@ -200,6 +200,7 @@ pub fn start_login(
     let mut child = command
         .spawn()
         .map_err(|error| format!("启动 tdl 登录失败: {error}"))?;
+    attach_child_to_kill_on_close_job(&child);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();

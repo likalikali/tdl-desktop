@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read},
     path::PathBuf,
-    process::Child,
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -18,11 +18,15 @@ use crate::{
         ClassifiedError, DownloadEvent, DownloadEventKind, DownloadFileProgress, DownloadRecord,
         DownloadRequest, DownloadStatus, SourceMode,
     },
-    util::{parse_progress, strip_ansi, write_json, TdlDatabaseGuard},
+    util::{
+        apply_hidden_process_flags, attach_child_to_kill_on_close_job, parse_progress, strip_ansi,
+        write_json, TdlDatabaseGuard,
+    },
 };
 
 const OUTPUT_THROTTLE_INTERVAL: Duration = Duration::from_millis(180);
 const OUTPUT_TAIL_MAX_LINES: usize = 24;
+const MAX_TRANSIENT_RETRIES: usize = 3;
 
 #[derive(Debug, Default)]
 pub struct OutputTail {
@@ -505,6 +509,131 @@ fn emit_line(
     );
 }
 
+#[derive(Debug, Clone)]
+pub struct DownloadRetrySpec {
+    pub tdl_path: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// 代理模式下对过高的并发参数做安全上限保护，避免大量连接被本地代理中止触发 gotd/td panic。
+pub fn stabilize_proxy_download_args(mut args: Vec<String>) -> (Vec<String>, bool) {
+    let has_proxy = args
+        .iter()
+        .any(|arg| arg == "--proxy" || arg.starts_with("--proxy="));
+    if !has_proxy {
+        return (args, false);
+    }
+
+    let mut adjusted = false;
+    adjusted |= clamp_numeric_flag(&mut args, "-l", 4);
+    adjusted |= clamp_numeric_flag(&mut args, "--limit", 4);
+    adjusted |= clamp_numeric_flag(&mut args, "-t", 8);
+    adjusted |= clamp_numeric_flag(&mut args, "--threads", 8);
+    adjusted |= clamp_numeric_flag(&mut args, "--pool", 8);
+    (args, adjusted)
+}
+
+fn clamp_numeric_flag(args: &mut [String], flag: &str, max_val: u8) -> bool {
+    let mut changed = false;
+    let prefix = format!("{flag}=");
+    let mut idx = 0;
+    while idx < args.len() {
+        if args[idx] == flag {
+            if let Some(val_slot) = args.get_mut(idx + 1) {
+                if let Ok(parsed) = val_slot.parse::<u8>() {
+                    if parsed > max_val {
+                        *val_slot = max_val.to_string();
+                        changed = true;
+                    }
+                }
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(raw_val) = args[idx].strip_prefix(&prefix) {
+            if let Ok(parsed) = raw_val.parse::<u8>() {
+                if parsed > max_val {
+                    args[idx] = format!("{prefix}{max_val}");
+                    changed = true;
+                }
+            }
+        }
+        idx += 1;
+    }
+    changed
+}
+
+fn build_retry_args(base_args: &[String], retry_index: usize) -> Vec<String> {
+    let mut args = base_args.to_vec();
+    let (max_limit, max_threads, max_pool) = match retry_index {
+        1 => (2, 4, 4),
+        2 => (2, 2, 4),
+        _ => (1, 2, 2),
+    };
+    clamp_numeric_flag(&mut args, "-l", max_limit);
+    clamp_numeric_flag(&mut args, "--limit", max_limit);
+    clamp_numeric_flag(&mut args, "-t", max_threads);
+    clamp_numeric_flag(&mut args, "--threads", max_threads);
+    clamp_numeric_flag(&mut args, "--pool", max_pool);
+
+    let has_takeout = args
+        .iter()
+        .any(|arg| arg == "--takeout" || arg.starts_with("--takeout="));
+    if !has_takeout {
+        args.push("--takeout".to_string());
+    }
+    let has_continue_or_restart = args.iter().any(|arg| {
+        arg == "--continue"
+            || arg == "--restart"
+            || arg.starts_with("--continue=")
+            || arg.starts_with("--restart=")
+    });
+    if !has_continue_or_restart {
+        args.push("--continue".to_string());
+    }
+    args
+}
+
+fn is_retryable_download_failure(exit_code: Option<i32>, output_detail: Option<&str>) -> bool {
+    let lower = output_detail.unwrap_or("").to_ascii_lowercase();
+    for fatal in [
+        "not authorized",
+        "unknown flag",
+        "no urls or files provided",
+        "permission denied",
+        "access is denied",
+        "invalid url",
+        "no such file",
+    ] {
+        if lower.contains(fatal) {
+            return false;
+        }
+    }
+    if exit_code == Some(2) {
+        return true;
+    }
+    for transient in [
+        "panic:",
+        "errgroup",
+        "eof",
+        "wsasend",
+        "wsarecv",
+        "connection",
+        "timeout",
+        "context deadline",
+        "broken pipe",
+        "reset by peer",
+        "redirect to cdn",
+        "engine was closed",
+        "flood",
+    ] {
+        if lower.contains(transient) {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct ProcessMonitorArgs {
     pub app: AppHandle,
     pub state: StateRefs,
@@ -515,6 +644,26 @@ pub struct ProcessMonitorArgs {
     pub output_tail: SharedOutputTail,
     pub output_join_handles: Vec<thread::JoinHandle<()>>,
     pub database_guard: TdlDatabaseGuard,
+    pub retry_spec: Option<DownloadRetrySpec>,
+}
+
+fn is_task_cancelled(state: &StateRefs, task_id: &str) -> bool {
+    state
+        .cancelled
+        .lock()
+        .map(|cancelled| cancelled.contains(task_id))
+        .unwrap_or(false)
+}
+
+fn sleep_with_cancel_check(state: &StateRefs, task_id: &str, total: Duration) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < total {
+        if is_task_cancelled(state, task_id) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(180));
+    }
+    is_task_cancelled(state, task_id)
 }
 
 pub fn spawn_process_monitor(args: ProcessMonitorArgs) {
@@ -524,36 +673,134 @@ pub fn spawn_process_monitor(args: ProcessMonitorArgs) {
             state,
             task_id,
             record_ids,
-            child,
+            mut child,
             cleanup_file,
-            output_tail,
-            output_join_handles,
+            mut output_tail,
+            mut output_join_handles,
             database_guard,
+            retry_spec,
         } = args;
         let _database_guard = database_guard;
+
+        let mut attempt: usize = 0;
         let exit_code = loop {
-            let status = {
-                let mut child = match child.lock() {
-                    Ok(child) => child,
-                    Err(_) => {
-                        eprintln!("[download] child process lock poisoned for task {task_id}");
-                        break None;
-                    }
+            let current_exit = loop {
+                let status = {
+                    let mut child = match child.lock() {
+                        Ok(child) => child,
+                        Err(_) => {
+                            eprintln!("[download] child process lock poisoned for task {task_id}");
+                            break None;
+                        }
+                    };
+                    child.try_wait()
                 };
-                child.try_wait()
+
+                match status {
+                    Ok(Some(status)) => break status.code(),
+                    Ok(None) => thread::sleep(Duration::from_millis(180)),
+                    Err(_) => break None,
+                }
             };
 
-            match status {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) => thread::sleep(Duration::from_millis(180)),
-                Err(_) => break None,
-            }
-        };
+            let _ = output_join_handles
+                .into_iter()
+                .map(|handle| handle.join())
+                .collect::<Vec<_>>();
+            output_join_handles = Vec::new();
 
-        let _ = output_join_handles
-            .into_iter()
-            .map(|handle| handle.join())
-            .collect::<Vec<_>>();
+            if current_exit == Some(0) || is_task_cancelled(&state, &task_id) {
+                break current_exit;
+            }
+
+            let detail_snapshot = output_tail.lock().ok().and_then(|tail| tail.joined());
+            let Some(spec) = retry_spec.as_ref() else {
+                break current_exit;
+            };
+            if attempt >= MAX_TRANSIENT_RETRIES
+                || !is_retryable_download_failure(current_exit, detail_snapshot.as_deref())
+            {
+                break current_exit;
+            }
+
+            attempt += 1;
+            let backoff_secs = (attempt as u64) * 2;
+            let exit_label = current_exit
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "未知".to_string());
+            emit_line(
+                &app,
+                &task_id,
+                format!(
+                    "检测到 tdl 异常中断 (退出码: {exit_label})，{backoff_secs} 秒后自动降低并发并启用 Takeout 重试 ({attempt}/{MAX_TRANSIENT_RETRIES})..."
+                ),
+                None,
+                None,
+                None,
+            );
+
+            if sleep_with_cancel_check(&state, &task_id, Duration::from_secs(backoff_secs)) {
+                break current_exit;
+            }
+
+            let next_args = build_retry_args(&spec.args, attempt);
+            let mut command = Command::new(&spec.tdl_path);
+            apply_hidden_process_flags(&mut command);
+            command
+                .args(&next_args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdin(Stdio::null());
+
+            let mut next_child = match command.spawn() {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    emit_line(
+                        &app,
+                        &task_id,
+                        format!("自动重试启动 tdl 失败: {error}"),
+                        None,
+                        None,
+                        Some(&output_tail),
+                    );
+                    break current_exit;
+                }
+            };
+            attach_child_to_kill_on_close_job(&next_child);
+
+            let stdout = next_child.stdout.take();
+            let stderr = next_child.stderr.take();
+            let next_child = Arc::new(Mutex::new(next_child));
+            if let Ok(mut running) = state.running.lock() {
+                running.insert(task_id.clone(), Arc::clone(&next_child));
+            }
+            if is_task_cancelled(&state, &task_id) {
+                if let Ok(mut c) = next_child.lock() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                break current_exit;
+            }
+
+            output_tail = shared_output_tail();
+            if let Some(stream) = stdout {
+                output_join_handles.push(spawn_output_reader(
+                    app.clone(),
+                    task_id.clone(),
+                    stream,
+                    Some(Arc::clone(&output_tail)),
+                ));
+            }
+            if let Some(stream) = stderr {
+                output_join_handles.push(spawn_output_reader(
+                    app.clone(),
+                    task_id.clone(),
+                    stream,
+                    Some(Arc::clone(&output_tail)),
+                ));
+            }
+            child = next_child;
+        };
 
         let cancelled = match state.cancelled.lock() {
             Ok(mut cancelled) => cancelled.remove(&task_id),
@@ -945,5 +1192,77 @@ mod tests {
 
         assert!(throttle.should_emit(Some(10.0), Some(&first), false));
         assert!(throttle.should_emit(Some(100.0), Some(&done), false));
+    }
+
+    #[test]
+    fn stabilizes_high_concurrency_under_proxy() {
+        let args = vec![
+            "--ns".into(),
+            "default".into(),
+            "--proxy".into(),
+            "http://127.0.0.1:20800".into(),
+            "download".into(),
+            "-l".into(),
+            "16".into(),
+            "-t".into(),
+            "16".into(),
+            "--pool".into(),
+            "32".into(),
+        ];
+        let (stabilized, adjusted) = stabilize_proxy_download_args(args);
+        assert!(adjusted);
+        assert_eq!(
+            stabilized,
+            vec![
+                "--ns",
+                "default",
+                "--proxy",
+                "http://127.0.0.1:20800",
+                "download",
+                "-l",
+                "4",
+                "-t",
+                "8",
+                "--pool",
+                "8",
+            ]
+        );
+    }
+
+    #[test]
+    fn retry_args_step_down_and_enable_takeout_and_continue() {
+        let base = vec![
+            "--proxy".into(),
+            "http://127.0.0.1:20800".into(),
+            "download".into(),
+            "-l".into(),
+            "4".into(),
+            "-t".into(),
+            "8".into(),
+            "--pool".into(),
+            "8".into(),
+        ];
+        let retry1 = build_retry_args(&base, 1);
+        assert!(retry1.contains(&"--takeout".to_string()));
+        assert!(retry1.contains(&"--continue".to_string()));
+        assert!(retry1.windows(2).any(|w| w == ["-t", "4"]));
+        assert!(retry1.windows(2).any(|w| w == ["--pool", "4"]));
+
+        let retry3 = build_retry_args(&base, 3);
+        assert!(retry3.windows(2).any(|w| w == ["-l", "1"]));
+        assert!(retry3.windows(2).any(|w| w == ["-t", "2"]));
+        assert!(retry3.windows(2).any(|w| w == ["--pool", "2"]));
+    }
+
+    #[test]
+    fn classifies_go_panic_as_retryable_and_auth_error_as_fatal() {
+        assert!(is_retryable_download_failure(
+            Some(2),
+            Some("golang.org/x/sync@v0.22.0/errgroup/errgroup.go:78 +0x95")
+        ));
+        assert!(!is_retryable_download_failure(
+            Some(1),
+            Some("not authorized: please run tdl login")
+        ));
     }
 }

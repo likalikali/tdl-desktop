@@ -17,8 +17,9 @@ use tauri::{path::BaseDirectory, AppHandle, Manager, State};
 use crate::{
     commands::OperationGuard,
     download::{
-        shared_output_tail, spawn_output_reader, spawn_process_monitor, ChildProcessGuard,
-        PendingHistoryGuard, ProcessMonitorArgs,
+        shared_output_tail, spawn_output_reader, spawn_process_monitor,
+        stabilize_proxy_download_args, ChildProcessGuard, DownloadRetrySpec, PendingHistoryGuard,
+        ProcessMonitorArgs,
     },
     state::AppState,
     tdl::resolve_tdl,
@@ -28,8 +29,9 @@ use crate::{
         DownloadRecord, DownloadStarted, DownloadStatus, MediaKind, MessageInfo, SourceMode,
     },
     util::{
-        apply_hidden_process_flags, lock, preview_command, run_with_timeout, tdl_database_guard,
-        tdl_database_guard_for_quick_task, validate_download_dir,
+        apply_hidden_process_flags, attach_child_to_kill_on_close_job, lock, preview_command,
+        run_with_timeout, tdl_database_guard, tdl_database_guard_for_quick_task,
+        validate_download_dir,
     },
 };
 
@@ -163,10 +165,10 @@ pub fn download_from_chat(
         &config,
     )?;
 
-    let download_args = prepend_tdl_global_args(
+    let (download_args, _) = stabilize_proxy_download_args(prepend_tdl_global_args(
         &config,
         build_chat_download_args(&request, &directory, &export_path),
-    );
+    ));
     let task_id = state.next_id("task");
     let created_at = Utc::now().to_rfc3339();
     let request_json = serde_json::to_value(&request).ok();
@@ -205,6 +207,7 @@ pub fn download_from_chat(
     let mut child = command
         .spawn()
         .map_err(|error| format!("启动 tdl 下载失败: {error}"))?;
+    attach_child_to_kill_on_close_job(&child);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let child = Arc::new(Mutex::new(child));
@@ -231,6 +234,11 @@ pub fn download_from_chat(
         ));
     }
 
+    let retry_spec = Some(DownloadRetrySpec {
+        tdl_path: tdl_path.clone(),
+        args: download_args.clone(),
+    });
+
     spawn_process_monitor(ProcessMonitorArgs {
         app,
         state: state.refs(),
@@ -241,6 +249,7 @@ pub fn download_from_chat(
         output_tail,
         output_join_handles,
         database_guard,
+        retry_spec,
     });
     child_guard.disarm();
     history_guard.disarm();
@@ -312,6 +321,7 @@ fn preview_chat_media_blocking(
                 "-f".to_string(),
                 export_path.to_string_lossy().to_string(),
                 "--skip-same".to_string(),
+                "--takeout".to_string(),
                 "--pool".to_string(),
                 "1".to_string(),
                 "--template".to_string(),
@@ -520,6 +530,7 @@ fn run_with_timeout_until(
     let mut child = command
         .spawn()
         .map_err(|error| format!("启动进程失败: {error}"))?;
+    attach_child_to_kill_on_close_job(&child);
     let started = Instant::now();
 
     loop {
