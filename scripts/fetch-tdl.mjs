@@ -137,7 +137,7 @@ execFileSync(
     "-ExecutionPolicy",
     "Bypass",
     "-Command",
-    `Expand-Archive -LiteralPath ${psQuote(archivePath)} -DestinationPath ${psQuote(extractDir)} -Force`,
+    `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${psQuote(archivePath)}, ${psQuote(extractDir)})`,
   ],
   { stdio: "inherit" },
 );

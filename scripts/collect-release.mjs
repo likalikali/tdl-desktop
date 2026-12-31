@@ -79,12 +79,13 @@ function cleanReleaseDir() {
 }
 
 function createPortableZip(sourceDir, destination) {
+  rmSync(destination, { force: true });
   execFileSync(
     "powershell.exe",
     [
       "-NoProfile",
       "-Command",
-      `$items = Get-ChildItem -LiteralPath ${psQuote(sourceDir)}; Compress-Archive -LiteralPath $items.FullName -DestinationPath ${psQuote(destination)} -Force`,
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory(${psQuote(sourceDir)}, ${psQuote(destination)})`,
     ],
     { stdio: "inherit" },
   );
