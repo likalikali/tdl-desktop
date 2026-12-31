@@ -111,12 +111,9 @@ fn detect_reachable_system_proxy() -> Option<String> {
     }
 
     let mut seen = std::collections::HashSet::new();
-    for candidate in candidates {
-        if seen.insert(candidate.clone()) && is_proxy_reachable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .find(|candidate| seen.insert(candidate.clone()) && is_proxy_reachable(candidate))
 }
 
 fn normalize_proxy_url(raw: &str) -> Option<String> {
