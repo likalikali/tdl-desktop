@@ -22,7 +22,11 @@ const platform = releasePlatform();
 const artifactBase = `${productSlug}-v${version}-${platform}`;
 
 const appExe = join(targetRelease, "tdl-desktop.exe");
-const bundledTdl = join(targetRelease, "resources", "tdl.exe");
+const bundledTdlCandidates = [
+  join(targetRelease, "resources", "tdl.exe"),
+  join(repoRoot, "src-tauri", "resources", "tdl.exe"),
+];
+const bundledTdl = bundledTdlCandidates.find((candidate) => existsSync(candidate)) ?? bundledTdlCandidates[0];
 const msiFiles = filesIn(join(targetRelease, "bundle", "msi"), ".msi");
 const msi = newestFile(msiFiles.filter((file) => basename(file).includes(version)));
 const portableZip = join(releaseDir, `${artifactBase}-portable.zip`);
